@@ -1,12 +1,9 @@
 import os
-from datetime import UTC, datetime
-from pathlib import Path
-
 import bs4
+
+from pathlib import Path
 from questionary import confirm
-from curl_cffi import get
 from rich import print
-from rich.markup import escape
 from pickledb import PickleDB
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rich.progress import (
@@ -15,26 +12,27 @@ from rich.progress import (
     SpinnerColumn,
     TaskProgressColumn,
     TimeRemainingColumn,
-    TextColumn
+    TextColumn,
 )
-from shrape.classes import Thread, Token
-from shrape.db import get_powblock_token, dump_powblock_token
-from shrape.utility import generate_token, print_info
+from shrape.classes import Thread
+from shrape.utility import print_info, dump_html
+from shrape.db import process_token
+from shrape.downloader import download_file
 
 
 SLID = "File not found"
 BASE = "https://8chan.moe"
 CAPTCHA = "POWBlock Check…"
 TOS = "Terms of Service"
-WORKERS = 16
+WORKERS = 8
+NAME = "8chan.moe"
+
 
 def process(file) -> tuple[str, Path, str] | None:
     block: str = file.find("a", class_="originalNameLink")
-    if block.get('href') is None:
+    if block.get("href") is None:
         return None
-    hashed_name = Path(
-        block.get('href').split("/")[2]
-    )
+    hashed_name = Path(block.get("href").split("/")[2])
 
     return block.get("href"), hashed_name, block.get("download")
 
@@ -47,31 +45,8 @@ def download(thread: Thread, unattended: bool) -> Thread:
     id = url.path.split("/")[3].split(".")[0]
     path: Path = Path(f"./out/8chan_moe/[{board}] ({id})/")
 
-    contents = None
     manifest = PickleDB(path / "manifest.json").load()
-
-    while True:
-        token: Token = get_powblock_token()
-
-        if not hasattr(token, "cookies"):
-            dump_powblock_token(generate_token(url))
-            continue
-
-        contents = bs4.BeautifulSoup(
-            get(
-                str(url),
-                impersonate="chrome",
-                cookies=token.cookies,
-                headers=token.headers,
-            ).text,
-            "html.parser",
-        )
-
-        assert contents.title
-        if contents.title.string == CAPTCHA or contents.title.string == TOS:
-            dump_powblock_token(generate_token(url))
-        else:
-            break
+    token, contents = process_token(NAME, url, [CAPTCHA, TOS])
 
     if contents.title.string == SLID:
         print(f"Thread #{id} on board '{board}' has slid")
@@ -89,17 +64,15 @@ def download(thread: Thread, unattended: bool) -> Thread:
     existing: int = 0
     new_dupes: int = 0
     old_dupes: int = 0
-    errors: int = 0
     files: list[bs4.element.PageElement] = []
     locations: list[Path] = []
 
     # Dupe check
     for file in filelist:
-        try:
-            href, hashed_name, name = process(file)
-        except Exception as _:
-            errors += 1
+        if (result := process(file)) is None:
             continue
+        
+        href, hashed_name, name = result
 
         assert name
 
@@ -122,7 +95,9 @@ def download(thread: Thread, unattended: bool) -> Thread:
 
     file_count = len(files)
 
-    print_info("8chan.moe", id, board, file_count, new_dupes, old_dupes, existing, errors)
+    print_info(
+        "8chan.moe", id, board, file_count, new_dupes, old_dupes, existing
+    )
 
     if not unattended:
         if not confirm("Do you want to continue?").ask():
@@ -132,6 +107,7 @@ def download(thread: Thread, unattended: bool) -> Thread:
         os.makedirs(path)
 
     manifest.save()
+    dump_html(path, contents)
 
     if file_count > 0:
         with Progress(
@@ -145,7 +121,9 @@ def download(thread: Thread, unattended: bool) -> Thread:
 
             with ThreadPoolExecutor(max_workers=WORKERS) as executor:
                 futures = {
-                    executor.submit(download_file, file, url, path, token)
+                    executor.submit(
+                        download_file, BASE, process, file, url, path, token
+                    )
                     for file in files
                 }
 
@@ -157,51 +135,10 @@ def download(thread: Thread, unattended: bool) -> Thread:
                     finally:
                         progress.advance(task)
 
-
-    if not isinstance(thread.name, str):
-        subject = contents.find(class_="subject")
-
-        if subject:
-            thread.name = subject.getText()
-
-    if not isinstance(thread.first_scraped, datetime):
-        thread.first_scraped = datetime.now(UTC)
-
-    thread.last_scraped = datetime.now(UTC)
+    thread.update(
+        subject.getText() if (subject := contents.find(class_="subject")) else None
+    )
 
     print()
 
     return thread
-
-
-def download_file(file, url, path, token) -> None:
-    href, hashed_name, _ = process(file)
-    location = path / hashed_name
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
-            " like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Referer": str(url),
-        "X-Requested-With": "XMLHttpRequest",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Dest": "empty",
-    }
-
-    img_response = get(
-        BASE + href,
-        impersonate="chrome",
-        timeout=None,
-        cookies=token.cookies,
-        headers=headers,
-    )
-    
-    if len(img_response.content) < 300:
-        print(f"[red]Error downloading {escape(location.name)}[/red]")
-        return None
-
-    with open(location, "wb") as file:
-        file.write(img_response.content)
-    print(f"[green]Downloaded {escape(location.name)}[/green]")
-    return None

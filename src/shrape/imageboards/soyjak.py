@@ -1,24 +1,30 @@
 import os
-from datetime import UTC, datetime
-from pathlib import Path
-
 import bs4
+
+from pathlib import Path
 from questionary import confirm
-from curl_cffi import get
 from rich import print
-from rich.progress import track
-from rich.markup import escape
 from pickledb import PickleDB
-
-
-from shrape.classes import Thread, Token
-from shrape.db import get_cf_token, dump_cf_token
-from shrape.utility import generate_token, print_info
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from rich.progress import (
+    BarColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TimeRemainingColumn,
+    TextColumn,
+)
+from shrape.classes import Thread
+from shrape.utility import print_info, dump_html
+from shrape.db import process_token
+from shrape.downloader import download_file
 
 
 SLID = "404 - Not found"
 BASE = "https://soyjak.st"
 CAPTCHA = "Just a moment..."
+WORKERS = 2
+NAME = "soyjak.st"
 
 
 def process(file) -> tuple[str, Path, str]:
@@ -38,31 +44,9 @@ def download(thread: Thread, unattended: bool) -> Thread:
     id = url.path.split("/")[3].split(".")[0]
     path: Path = Path(f"./out/[{board}] ({id})/")
 
-    contents = None
     manifest = PickleDB(path / "manifest.json").load()
 
-    while True:
-        token: Token = get_cf_token()
-
-        if not hasattr(token, "cookies"):
-            dump_cf_token(generate_token(url))
-            continue
-
-        contents = bs4.BeautifulSoup(
-            get(
-                str(url),
-                impersonate="chrome",
-                cookies=token.cookies,
-                headers=token.headers,
-            ).text,
-            "html.parser",
-        )
-
-        assert contents.title
-        if contents.title.string == CAPTCHA:
-            dump_cf_token(generate_token(url))
-        else:
-            break
+    token, contents = process_token(NAME, url, [CAPTCHA])
 
     if contents.title.string == SLID:
         print(f"Thread #{id} on board '{board}' has slid")
@@ -117,33 +101,37 @@ def download(thread: Thread, unattended: bool) -> Thread:
         os.makedirs(path)
 
     manifest.save()
+    dump_html(path, contents)
 
     if file_count > 0:
-        for file in track(files, description="Downloading Images..."):
-            href, hashed_name, _ = process(file)
-            location = path / hashed_name
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+        ) as progress:
+            task = progress.add_task("[cyan]Downloading images...", total=file_count)
 
-            img_response = get(
-                BASE + href,
-                impersonate="chrome",
-                timeout=None,
-                cookies=token.cookies,
-                headers=token.headers,
-            )
-            with open(location, "wb") as file:
-                file.write(img_response.content)
-            print(f"[green]Downloaded {escape(location.name)}[/green]")
+            with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+                futures = {
+                    executor.submit(
+                        download_file, BASE, process, file, url, path, token
+                    )
+                    for file in files
+                }
 
-    if not isinstance(thread.name, str):
-        subject = contents.find(class_="subject")
+                for future in as_completed(futures):
+                    try:
+                        future.result()  # Will raise exceptions if any occurred inside download_file
+                    except Exception as exc:
+                        print(f"Task generated an exception: {exc}")
+                    finally:
+                        progress.advance(task)
 
-        if subject:
-            thread.name = subject.getText()
-
-    if not isinstance(thread.first_scraped, datetime):
-        thread.first_scraped = datetime.now(UTC)
-
-    thread.last_scraped = datetime.now(UTC)
+    thread.update(
+        subject.getText() if (subject := contents.find(class_="subject")) else None
+    )
 
     print()
 

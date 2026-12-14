@@ -1,14 +1,12 @@
-from pathlib import Path
-from typing import Any
-
+import bs4
+from pydantic import HttpUrl
 from rtoml import load, dump
-
 from pickledb import PickleDB
-
 from shrape.classes import Thread, Token
-from shrape.utility import get_thread_by_url, STORAGE
-
-THREADS = Path("./threads.toml")
+from shrape.utility import get_thread_by_url, STORAGE, THREADS
+from typing import Any
+from patchright.sync_api import sync_playwright
+from curl_cffi import get
 
 
 def get_threads() -> list[Thread]:
@@ -18,7 +16,7 @@ def get_threads() -> list[Thread]:
 def dump_threads(new_threads: list[Thread]) -> None:
     data = load(THREADS)
     threads: list[Thread] = []
-    result: dict[str, list[dict[str, Any]]] = {"keyed": [], "locked": []}
+    result: dict[str, list[dict[str, Thread]]] = {"keyed": [], "locked": []}
 
     if "keyed" in data:
         threads.extend(
@@ -49,26 +47,74 @@ def dump_threads(new_threads: list[Thread]) -> None:
     )
 
 
-def get_cf_token() -> Token | None:
+def get_token(name: str) -> Token | None:
     with PickleDB(STORAGE) as db:
-        token = db.get("cf_token")
-        if token is None:
+        try:
+            return Token.from_dict(db.get(name))
+        except TypeError:
             return None
-        return Token.from_dict(token)
 
 
-def dump_cf_token(token: Token) -> None:
+def dump_token(name: str, url: HttpUrl) -> None:
     with PickleDB(STORAGE) as db:
-        db.set("cf_token", token.to_dict())
+        db.set(name, generate_token(url).to_dict())
 
-def get_powblock_token() -> Token | None:
+
+def generate_token(url: HttpUrl) -> Token:
+    browser_path: str = None
     with PickleDB(STORAGE) as db:
-        token = db.get("powblock_token")
-        if token is None:
-            return None
-        return Token.from_dict(token)
+        browser_path = db.get("browser_path")
+        if browser_path is None:
+            browser_path = str(input("Enter the path to Chromium: "))
+            db.set("browser_path", browser_path)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=browser_path,
+            headless=False,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--ignore-gpu-blocklist=false",
+            ],
+        )
+        context = browser.new_context(
+            viewport={"width": 1920, "height": 1080},
+            device_scale_factor=1,
+        )
+        page = context.new_page()
+        page.goto(str(url))
+        input("Press enter once capcha is solved...")
+        playwright_cookies = context.cookies()
+        headers: dict[str, Any] = {"User-Agent": page.evaluate("navigator.userAgent")}
+        cookies = {cookie["name"]: cookie["value"] for cookie in playwright_cookies}
+        browser.close()
+
+    return Token(cookies, headers)
 
 
-def dump_powblock_token(token: Token) -> None:
-    with PickleDB(STORAGE) as db:
-        db.set("powblock_token", token.to_dict())
+def process_token(name: str, url: HttpUrl, block_names: list[str]) -> tuple[Token, Any]:
+    token: Token = get_token(name)
+    contents = None
+
+    if not hasattr(token, "cookies") or not hasattr(token, "headers"):
+        dump_token(name, url)
+        token = get_token(name)
+
+    while True:
+        contents = bs4.BeautifulSoup(
+            get(
+                str(url),
+                impersonate="chrome",
+                cookies=token.cookies,
+                headers=token.headers,
+            ).text,
+            "html.parser",
+        )
+
+        assert contents.title
+        if contents.title.string in block_names:
+            dump_token(name, url)
+        else:
+            break
+
+    return token, contents

@@ -1,7 +1,7 @@
-from datetime import datetime
-from typing import Any, Self
-
 import typed_argparse as tap
+
+from datetime import UTC, datetime
+from typing import Any, Self
 from pydantic import HttpUrl
 
 
@@ -11,6 +11,12 @@ class Thread:
     first_scraped: datetime | None = None
     last_scraped: datetime | None = None
     slid: bool = False
+
+    def update(self, subject: str) -> None:
+        self.name = subject
+        self.last_scraped = datetime.now(UTC)
+        if not isinstance(self.first_scraped, datetime):
+            self.first_scraped = self.last_scraped
 
     def to_dict(self) -> dict[str, Any]:
         thread_dict: dict[str, Any] = {"url": str(self.url)}
